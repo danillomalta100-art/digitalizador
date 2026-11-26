@@ -117,6 +117,22 @@ details.more[open] summary{margin-bottom:10px}
 @media (prefers-reduced-motion: reduce){.spin{animation-duration:3s}}
 
 #toast{position:fixed;left:50%;bottom:calc(96px + env(safe-area-inset-bottom,0px));transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:10px;font-size:14px;font-weight:500;width:max-content;max-width:calc(100% - 32px);text-align:center;z-index:9;box-shadow:0 6px 20px rgba(0,0,0,.25)}
+/* live camera */
+.camtools{display:flex;gap:6px}
+.camtools button[aria-pressed="true"]{color:var(--accent)}
+.camstage{flex:1;min-height:0;position:relative;background:#000;overflow:hidden}
+#camVideo,#camOverlay{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+#camOverlay{pointer-events:none}
+.camhint{position:absolute;left:50%;bottom:14px;transform:translateX(-50%);margin:0;background:rgba(0,0,0,.6);color:#fff;padding:6px 12px;border-radius:999px;font-size:13px;white-space:nowrap}
+.camfoot{flex-direction:row!important;align-items:center;justify-content:space-between}
+.camside{flex:0 0 84px;display:flex;flex-direction:column;align-items:center;gap:2px;font-size:12px;font-weight:600;color:var(--stage-ink);background:transparent!important;border:0!important;min-height:56px;cursor:pointer}
+.camside svg{width:24px;height:24px}
+#camCount{font-family:var(--mono);font-size:15px;color:var(--accent)}
+.shutter{width:74px;height:74px;border-radius:50%;border:4px solid #fff!important;background:transparent!important;padding:5px;min-height:0}
+.shutter span{display:block;width:100%;height:100%;border-radius:50%;background:#fff;transition:transform .1s}
+.shutter:active span{transform:scale(.9)}
+.shutter.armed span{background:var(--accent)}
+@media (prefers-reduced-motion: reduce){.shutter span{transition:none}}
 </style>
 </head>
 <body>
@@ -130,7 +146,7 @@ details.more[open] summary{margin-bottom:10px}
   <main class="work pad" id="work">
     <div class="empty" id="empty">
       <h2>Fotografe o documento e gere o PDF</h2>
-      <p>Coloque a folha sobre uma mesa escura, com boa luz. O app encontra as bordas, endireita a página e deixa o fundo branco.</p>
+      <p>Toque em Escanear e aponte para a folha, com um pouco de mesa em volta. Quando o contorno ficar amarelo, fotografe. O app endireita a página e deixa o fundo branco.</p>
       <div class="steps">
         <div><span>1</span>Fotografar</div>
         <div><span>2</span>Ajustar bordas</div>
@@ -139,11 +155,12 @@ details.more[open] summary{margin-bottom:10px}
       <button id="sampleBtn" class="ghost" type="button">Testar com uma foto de exemplo</button>
     </div>
     <div class="grid" id="grid"></div>
-    <div class="note" id="privacy"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg><span>Tudo é processado neste celular. Nenhuma imagem é enviada para a internet. As páginas somem ao fechar o app, então salve o PDF antes. <b id="appVersion">Versão 10</b></span></div>
+    <div class="note" id="privacy"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg><span>Tudo é processado neste celular. Nenhuma imagem é enviada para a internet. As páginas somem ao fechar o app, então salve o PDF antes. <b id="appVersion">Versão 11</b></span></div>
   </main>
   <footer class="actions pad">
     <div class="row">
-      <label class="btn primary" for="camInput"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>Fotografar<input id="camInput" type="file" accept="image/*" capture="environment"></label>
+      <button class="primary" id="camBtn" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>Escanear</button>
+      <input id="camInput" type="file" accept="image/*" capture="environment" hidden>
       <label class="btn" for="galInput"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m21 17-5-5-9 8"/></svg>Galeria<input id="galInput" type="file" accept="image/*" multiple></label>
     </div>
     <div id="exportBox" hidden>
@@ -164,6 +181,28 @@ details.more[open] summary{margin-bottom:10px}
       </div>
       <p class="namehint" id="nameHint" aria-live="polite"></p>
     </div>
+  </footer>
+</section>
+
+<!-- ================= LIVE CAMERA ================= -->
+<section id="cam" class="view dark" hidden>
+  <header class="bar pad">
+    <button class="ghost" id="camClose" type="button">Fechar</button>
+    <div class="camtools">
+      <button class="ghost" id="camAuto" type="button" aria-pressed="false">Auto</button>
+      <button class="ghost" id="camTorch" type="button" aria-pressed="false" hidden>Flash</button>
+      <button class="ghost" id="camNative" type="button" title="Abre a câmera do próprio celular, com a resolução máxima">Câmera do celular</button>
+    </div>
+  </header>
+  <div class="camstage" id="camStage">
+    <video id="camVideo" playsinline muted autoplay></video>
+    <canvas id="camOverlay"></canvas>
+    <p class="camhint" id="camHint">Aponte para o documento</p>
+  </div>
+  <footer class="actions pad camfoot">
+    <label class="camside" for="galInput2"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m21 17-5-5-9 8"/></svg>Galeria<input id="galInput2" type="file" accept="image/*" multiple hidden></label>
+    <button class="shutter" id="camShot" type="button" aria-label="Fotografar"><span></span></button>
+    <button class="camside" id="camDone" type="button"><span id="camCount">0</span>Concluir</button>
   </footer>
 </section>
 

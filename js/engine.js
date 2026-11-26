@@ -103,8 +103,9 @@ function anglesOk(q){
   }
   return true;
 }
-function detectCorners(src){
-  const S = 480, k = S / Math.max(src.width, src.height);
+// size: working resolution (long side); the live camera uses a smaller one to keep up
+function detectCorners(src, S = 480){
+  const k = S / Math.max(src.width, src.height);
   const w = Math.max(16, Math.round(src.width * k)), h = Math.max(16, Math.round(src.height * k)), n = w * h;
   const c = newCanvas(w, h), x = c.getContext('2d', { willReadFrequently: true });
   x.drawImage(src, 0, 0, w, h);

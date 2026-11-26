@@ -7,7 +7,7 @@ const $ = s => document.querySelector(s);
 const pages = [];               // {id, src, corners, rot, filter, out, thumb}
 let uid = 0, ed = null, queue = [];
 const opt = { size: 'a4', q: 'padrao', auto: 'on', align: 'on', ocr: 'on' };
-const views = ['home','crop','finish'];
+const views = ['home','cam','crop','finish'];
 const show = v => views.forEach(id => $('#'+id).hidden = id !== v);
 const tick = () => new Promise(r => requestAnimationFrame(() => setTimeout(r, 16)));
 const DEFAULT_FILTER = 'auto';
@@ -101,7 +101,7 @@ async function runDetect(){
 }
 $('#cropReset').onclick = runDetect;
 $('#cropFull').onclick = () => { ed.corners = fullCorners(ed.src); drawCrop(); };
-$('#cropCancel').onclick = () => { ed = null; nextInQueue() || show('home'); };
+$('#cropCancel').onclick = () => { ed = null; nextInQueue() || backToStart(); };
 $('#cropOk').onclick = async () => {
   busy('#cropBusy', true, 'Recortando…'); await tick();
   ed.warped = flatten(ed.src, ed.corners); ed.cache = {};
@@ -131,7 +131,7 @@ $('#finOk').onclick = async () => {
   const p = ed.page; p.corners = ed.corners; p.rot = ed.rot; p.filter = ed.filter; p.out = await processed();
   p.thumb = thumbOf(p.out);
   const isNew = !pages.includes(p); if (isNew) pages.push(p);
-  ed = null; render(); if (!nextInQueue()) show('home');
+  ed = null; render(); if (!nextInQueue()) backToStart();
   toast(isNew ? `Página ${pages.indexOf(p) + 1} adicionada` : 'Página atualizada');
 };
 function thumbOf(c){ const s = 320 / Math.max(c.width, c.height), t = newCanvas(Math.round(c.width*s), Math.round(c.height*s)); t.getContext('2d').drawImage(c, 0, 0, t.width, t.height); return t.toDataURL('image/jpeg', .7); }
@@ -141,7 +141,10 @@ function thumbOf(c){ const s = 320 / Math.max(c.width, c.height), t = newCanvas(
 async function openPhoto(page){
   startEdit(page); show('crop'); await tick(); layoutCrop();
   busy('#cropBusy', true, 'Procurando a folha…'); await tick();
-  const r = await detectFor(page);
+  let r = await detectFor(page);
+  // the photo's own detection wins; when it is unsure, the outline the live camera locked on
+  // (same frame shape) is used instead
+  if (!(r && r.confident) && page.hintQuad) r = { corners: page.hintQuad.map(p => ({ x: p.x * page.src.width, y: p.y * page.src.height })), confident: true };
   if (r) ed.corners = r.corners.map(p => ({...p}));
   if (r && r.confident && opt.auto === 'on'){
     busy('#cropBusy', true, 'Recortando…'); await tick();
@@ -182,6 +185,123 @@ function nextInQueue(){ const p = queue.shift(); if (!p) return false; openCrop(
 $('#camInput').onchange = e => { intake(e.target.files); e.target.value = ''; };
 $('#galInput').onchange = e => { intake(e.target.files); e.target.value = ''; };
 
+/* ---------- live camera ----------
+   The rear camera runs inside the app. A few times a second a reduced frame goes through the
+   same sheet detector and its outline is drawn over the picture, so the photo is taken only
+   once the sheet is found. With Auto on, the photo takes itself when the outline holds still.
+   The shot itself uses the camera's full resolution. */
+const cam = { stream: null, track: null, timer: 0, raf: 0, quad: null, shown: null, conf: false, stableSince: 0, auto: false, busy: false, session: false, unavailable: false };
+const video = $('#camVideo'), ov = $('#camOverlay'), ovx = ov.getContext('2d');
+try { cam.auto = localStorage.getItem('dig.camAuto') === 'on'; } catch {}
+$('#camAuto').setAttribute('aria-pressed', cam.auto);
+const updateCamCount = () => { $('#camCount').textContent = pages.length; };
+
+async function openCamera(){
+  cam.session = true; show('cam'); updateCamCount();
+  if (!cam.stream){
+    try {
+      cam.stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 4032 }, height: { ideal: 3024 } } });
+    } catch (err) {
+      cam.session = false; cam.unavailable = true; show('home');
+      toast(err && err.name === 'NotAllowedError' ? 'O app não tem permissão para usar a câmera. Toque em Escanear de novo para usar a câmera do celular, ou libere a câmera nos ajustes.' : 'Não consegui abrir a câmera aqui. Toque em Escanear de novo para usar a câmera do celular.', 6000);
+      return;
+    }
+    cam.track = cam.stream.getVideoTracks()[0];
+    video.srcObject = cam.stream;
+    const caps = cam.track.getCapabilities ? cam.track.getCapabilities() : {};
+    $('#camTorch').hidden = !caps.torch; $('#camTorch').setAttribute('aria-pressed', 'false');
+  }
+  await video.play().catch(() => {});
+  cam.quad = cam.shown = null; cam.conf = false; cam.stableSince = performance.now(); cam.busy = false;
+  clearTimeout(cam.timer); cam.timer = setTimeout(loopDetect, 300);
+  cancelAnimationFrame(cam.raf); cam.raf = requestAnimationFrame(drawOverlay);
+}
+function stopCamera(){
+  clearTimeout(cam.timer); cancelAnimationFrame(cam.raf);
+  if (cam.stream) cam.stream.getTracks().forEach(t => t.stop());
+  cam.stream = cam.track = null; video.srcObject = null;
+}
+function closeCamera(){ stopCamera(); cam.session = false; }
+function loopDetect(){
+  if ($('#cam').hidden || cam.busy) return;
+  const vw = video.videoWidth, vh = video.videoHeight, now = performance.now();
+  if (vw && vh){
+    const s = 320 / Math.max(vw, vh), f = newCanvas(Math.round(vw * s), Math.round(vh * s));
+    f.getContext('2d').drawImage(video, 0, 0, f.width, f.height);
+    const r = detectCorners(f, 320);
+    if (r){
+      const q = r.corners.map(p => ({ x: p.x / f.width, y: p.y / f.height }));
+      const moved = cam.quad ? Math.max(...q.map((p, i) => Math.hypot(p.x - cam.quad[i].x, p.y - cam.quad[i].y))) : 1;
+      if (moved > .025 || !r.confident) cam.stableSince = now;
+      cam.quad = q; cam.conf = r.confident;
+    } else { cam.quad = null; cam.conf = false; cam.stableSince = now; }
+    const hold = cam.auto && cam.conf ? Math.min(1, (now - cam.stableSince) / 1300) : 0;
+    $('#camShot').classList.toggle('armed', cam.conf);
+    $('#camHint').textContent = !cam.quad ? 'Aponte para o documento' : !cam.conf ? 'Enquadre a folha inteira, com um pouco de mesa em volta' : cam.auto ? (hold < 1 ? 'Segure firme…' : 'Fotografando') : 'Folha encontrada. Toque para fotografar';
+    if (hold >= 1){ shoot(); return; }
+  }
+  cam.timer = setTimeout(loopDetect, 160);
+}
+// the outline glides toward the latest detection, so it does not jump between frames
+function drawOverlay(){
+  if ($('#cam').hidden) return;
+  const dpr = Math.min(2, devicePixelRatio || 1), cw = ov.clientWidth, ch = ov.clientHeight;
+  if (ov.width !== Math.round(cw * dpr) || ov.height !== Math.round(ch * dpr)){ ov.width = Math.round(cw * dpr); ov.height = Math.round(ch * dpr); }
+  ovx.setTransform(1, 0, 0, 1, 0, 0); ovx.clearRect(0, 0, ov.width, ov.height);
+  if (cam.quad){
+    cam.shown = cam.shown ? cam.shown.map((p, i) => ({ x: p.x + (cam.quad[i].x - p.x) * .35, y: p.y + (cam.quad[i].y - p.y) * .35 })) : cam.quad.map(p => ({ ...p }));
+  } else cam.shown = null;
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (cam.shown && vw){
+    const k = Math.min(cw / vw, ch / vh), ox = (cw - vw * k) / 2, oy = (ch - vh * k) / 2;
+    const pts = cam.shown.map(p => [(ox + p.x * vw * k) * dpr, (oy + p.y * vh * k) * dpr]);
+    const acc = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#f5c518';
+    ovx.beginPath(); pts.forEach(([x, y], i) => i ? ovx.lineTo(x, y) : ovx.moveTo(x, y)); ovx.closePath();
+    ovx.fillStyle = cam.conf ? 'rgba(245,197,24,.18)' : 'rgba(255,255,255,.08)'; ovx.fill();
+    ovx.lineWidth = 3 * dpr; ovx.strokeStyle = cam.conf ? acc : 'rgba(255,255,255,.7)';
+    ovx.setLineDash(cam.conf ? [] : [10 * dpr, 8 * dpr]); ovx.stroke(); ovx.setLineDash([]);
+  }
+  cam.raf = requestAnimationFrame(drawOverlay);
+}
+async function shoot(){
+  if (cam.busy || !cam.stream) return;
+  cam.busy = true; clearTimeout(cam.timer);
+  const stage = $('#camStage'); stage.style.opacity = '.3'; setTimeout(() => stage.style.opacity = '', 120);
+  const hint = cam.conf && cam.quad ? cam.quad.map(p => ({ ...p })) : null;
+  let src = null;
+  // a real photo at the sensor's full size where the browser allows it (Android); otherwise the
+  // largest video frame (iPhone)
+  try { if ('ImageCapture' in window && cam.track){ const blob = await new ImageCapture(cam.track).takePhoto(); src = await loadFile(blob); } } catch {}
+  if (!src){ const vw = video.videoWidth, vh = video.videoHeight; if (!vw){ cam.busy = false; cam.timer = setTimeout(loopDetect, 160); return; }
+    src = newCanvas(vw, vh); src.getContext('2d').drawImage(video, 0, 0); }
+  video.pause();
+  const page = { id: ++uid, src, corners: fullCorners(src, .06), rot: 0, filter: DEFAULT_FILTER };
+  // the live outline is only a fallback, and only when the photo has the preview's shape
+  if (hint && video.videoWidth && Math.abs(src.width / src.height - video.videoWidth / video.videoHeight) < .02) page.hintQuad = hint;
+  await openPhoto(page);
+  cam.busy = false;
+}
+// after a page is finished or dropped: back to the camera while a camera session is on
+function backToStart(){ if (cam.session) openCamera(); else show('home'); }
+$('#camBtn').onclick = () => {
+  if (cam.unavailable || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){ $('#camInput').click(); return; }
+  openCamera();
+};
+$('#camShot').onclick = () => shoot();
+// the phone's own camera app takes larger photos than a browser preview on some phones (iPhone)
+$('#camNative').onclick = () => { closeCamera(); show('home'); $('#camInput').click(); };
+$('#camDone').onclick = $('#camClose').onclick = () => { closeCamera(); show('home'); };
+$('#camAuto').onclick = () => { cam.auto = !cam.auto; $('#camAuto').setAttribute('aria-pressed', cam.auto); try { localStorage.setItem('dig.camAuto', cam.auto ? 'on' : 'off'); } catch {}
+  toast(cam.auto ? 'Captura automática ligada: segure o celular parado sobre a folha.' : 'Captura automática desligada.'); cam.stableSince = performance.now(); };
+$('#camTorch').onclick = async () => { const on = $('#camTorch').getAttribute('aria-pressed') !== 'true';
+  try { await cam.track.applyConstraints({ advanced: [{ torch: on }] }); $('#camTorch').setAttribute('aria-pressed', on); } catch { toast('Não consegui ligar o flash.'); } };
+$('#galInput2').onchange = e => { const f = [...e.target.files]; e.target.value = ''; closeCamera(); intake(f); };
+// the camera is released while the app is in the background and picked up again on return
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden){ if (cam.stream) stopCamera(); }
+  else if (cam.session && !$('#cam').hidden) openCamera();
+});
+
 /* ---------- home list ---------- */
 const ic = {
   l: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m15 18-6-6 6-6"/></svg>',
@@ -189,7 +309,7 @@ const ic = {
   d: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M10 11v6m4-6v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>'
 };
 function render(){
-  const n = pages.length;
+  const n = pages.length; updateCamCount();
   $('#count').textContent = n === 1 ? '1 página' : `${n} páginas`;
   $('#empty').hidden = n > 0; $('#exportBox').hidden = n === 0;
   $('#grid').innerHTML = pages.map((p, i) => `
@@ -237,10 +357,10 @@ const DOC_TYPES = [
   [/oficio/, 'Oficio'], [/requerimento/, 'Requerimento'], [/peticao/, 'Peticao'], [/proposta\s+de\s+acordo/, 'Proposta_de_Acordo'],
   [/declaracao/, 'Declaracao'], [/contrato/, 'Contrato'], [/nota\s+fiscal|danfe/, 'Nota_Fiscal'], [/comprovante/, 'Comprovante'],
   [/boleto/, 'Boleto'], [/recibo/, 'Recibo'], [/certidao/, 'Certidao'], [/laudo/, 'Laudo'], [/atestado/, 'Atestado'],
-  [/fatura/, 'Fatura'], [/reclamacao/, 'Reclamacao']
+  [/fatura/, 'Fatura'], [/extrato/, 'Extrato'], [/reclamacao/, 'Reclamacao']
 ];
 const plain = s => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-function nameFromText(text){
+function nameFromText(text, lines = []){
   const flat = plain(text).replace(/\s+/g, ' '), low = flat.toLowerCase();
   let type = null, at = Infinity;
   for (const [re, label] of DOC_TYPES){ const m = low.match(re); if (m && m.index < at){ at = m.index; type = label; } }
@@ -258,8 +378,13 @@ function nameFromText(text){
   if (type) parts.push(type);
   if (num) parts.push((type ? 'Processo_' : 'Doc_') + num);
   if (company && company.length > 2) parts.push(company);
-  if (!type){ // no known kind: use the first line that reads like a heading
-    const line = text.split('\n').map(l => l.trim()).find(l => /[A-Za-zÀ-ú]{3,}/.test(l) && l.length >= 6 && l.length <= 70 && !/https?:|www\./i.test(l) && (l.replace(/[^A-Za-zÀ-ú ]/g, '').length / l.length) > .7);
+  if (!type){ // no known kind: use the first line that reads like a heading, and only one the
+    // OCR is sure of and that reads like words (a faded receipt otherwise gives "OodTRUOO_goi")
+    const sure = lines.length ? lines.filter(l => l.conf >= 75).map(l => l.text) : text.split('\n');
+    const wordy = l => { const ws = plain(l).split(/\s+/).filter(w => /[A-Za-z]/.test(w));
+      const ok = ws.filter(w => w.length >= 3 && /[aeiouAEIOU]/.test(w) && !/[a-z][A-Z]/.test(w) && (w.match(/[aeiouAEIOU]/g).length / w.length) >= .2);
+      return ws.length && ok.length / ws.length >= .7; };
+    const line = sure.map(l => l.trim()).find(l => /[A-Za-zÀ-ú]{3,}/.test(l) && l.length >= 6 && l.length <= 70 && !/https?:|www\./i.test(l) && (l.replace(/[^A-Za-zÀ-ú ]/g, '').length / l.length) > .7 && wordy(l));
     if (line) parts.unshift(plain(line).replace(/[^A-Za-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 50));
   }
   const name = parts.join('_').replace(/[^A-Za-z0-9.\-_]+/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '').slice(0, 90);
@@ -271,8 +396,9 @@ async function readHeading(c){
   const s = Math.min(1, 1400 / c.width), w = Math.round(c.width * s), h = Math.round(c.height * .45 * s);
   const top = newCanvas(w, h), x = top.getContext('2d');
   x.fillStyle = '#fff'; x.fillRect(0, 0, w, h); x.drawImage(c, 0, 0, c.width, c.height * .45, 0, 0, w, h);
-  const { data } = await worker.recognize(top);
-  return data.text || '';
+  const { data } = await worker.recognize(top, {}, { text: true, blocks: true });
+  const lines = (data.blocks || []).flatMap(b => (b.paragraphs || []).flatMap(p => (p.lines || []).map(l => ({ text: l.text, conf: l.confidence }))));
+  return { text: data.text || '', lines };
 }
 async function maybeAutoName(){
   if (!pages.length){ if (nameAuto){ $('#fname').value = ''; setHint(''); } ocrFor = null; return; }
@@ -280,7 +406,7 @@ async function maybeAutoName(){
   const first = pages[0].out; if (ocrFor === first) return; ocrFor = first;
   setHint('Lendo o título do documento…');
   try {
-    const name = nameFromText(await readHeading(first));
+    const head = await readHeading(first), name = nameFromText(head.text, head.lines);
     if (ocrFor !== first || !nameAuto) return;
     if (name){ $('#fname').value = name; setHint('Nome sugerido pelo título do documento. Toque no campo para mudar.'); }
     else setHint('Não identifiquei o título. Digite um nome, se quiser.');

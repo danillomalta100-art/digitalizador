@@ -6,7 +6,7 @@ const flatten = (src, corners) => Engine.flatten(src, corners, opt.align === 'on
 const $ = s => document.querySelector(s);
 const pages = [];               // {id, src, corners, rot, filter, out, thumb}
 let uid = 0, ed = null, queue = [];
-const opt = { size: 'a4', q: 'padrao', auto: 'on', align: 'on', ocr: 'on' };
+const opt = { size: 'a4', q: 'padrao', auto: 'on', align: 'on', ocr: 'on', search: 'on' };
 const views = ['home','cam','crop','finish'];
 const show = v => views.forEach(id => $('#'+id).hidden = id !== v);
 const tick = () => new Promise(r => requestAnimationFrame(() => setTimeout(r, 16)));
@@ -309,7 +309,7 @@ const ic = {
   d: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M10 11v6m4-6v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>'
 };
 function render(){
-  const n = pages.length; updateCamCount();
+  const n = pages.length; updateCamCount(); setTimeout(readPagesInBackground, 1500);
   $('#count').textContent = n === 1 ? '1 página' : `${n} páginas`;
   $('#empty').hidden = n > 0; $('#exportBox').hidden = n === 0;
   $('#grid').innerHTML = pages.map((p, i) => `
@@ -339,8 +339,9 @@ $('#grid').onclick = async e => {
 /* ---------- PDF ---------- */
 function segs(id, key){ $(id).onclick = e => { const b = e.target.closest('button'); if (!b) return; opt[key] = b.dataset.v;
   $(id).querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', x === b));
-  if (key === 'auto' || key === 'align' || key === 'ocr') try { localStorage.setItem('dig.' + key, opt[key]); } catch {} }; }
-segs('#segSize', 'size'); segs('#segQ', 'q'); segs('#segAuto', 'auto'); segs('#segAlign', 'align'); segs('#segOcr', 'ocr');
+  if (key === 'auto' || key === 'align' || key === 'ocr' || key === 'search') try { localStorage.setItem('dig.' + key, opt[key]); } catch {} }; }
+segs('#segSize', 'size'); segs('#segQ', 'q'); segs('#segAuto', 'auto'); segs('#segAlign', 'align'); segs('#segOcr', 'ocr'); segs('#segSearch', 'search');
+try { if (localStorage.getItem('dig.search') === 'off'){ opt.search = 'off'; $('#segSearch').querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', x.dataset.v === 'off')); } } catch {}
 try { if (localStorage.getItem('dig.ocr') === 'off'){ opt.ocr = 'off'; $('#segOcr').querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', x.dataset.v === 'off')); } } catch {}
 
 /* ---------- file name from the document's heading ----------
@@ -390,9 +391,9 @@ function nameFromText(text, lines = []){
   const name = parts.join('_').replace(/[^A-Za-z0-9.\-_]+/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '').slice(0, 90);
   return name.length >= 4 ? name : null;
 }
+const getOcr = () => ocrWorker || (ocrWorker = Tesseract.createWorker('por', 1, { workerPath: 'ocr/worker.min.js', corePath: 'ocr/', langPath: 'ocr/', gzip: true, workerBlobURL: false }));
 async function readHeading(c){
-  if (!ocrWorker) ocrWorker = Tesseract.createWorker('por', 1, { workerPath: 'ocr/worker.min.js', corePath: 'ocr/', langPath: 'ocr/', gzip: true, workerBlobURL: false });
-  const worker = await ocrWorker;
+  const worker = await getOcr();
   const s = Math.min(1, 1400 / c.width), w = Math.round(c.width * s), h = Math.round(c.height * .45 * s);
   const top = newCanvas(w, h), x = top.getContext('2d');
   x.fillStyle = '#fff'; x.fillRect(0, 0, w, h); x.drawImage(c, 0, 0, c.width, c.height * .45, 0, 0, w, h);
@@ -420,7 +421,44 @@ function cleanName(s){
   if (!s){ const d = new Date(), z = x => String(x).padStart(2, '0'); s = `Digitalizacao_${d.getFullYear()}-${z(d.getMonth()+1)}-${z(d.getDate())}_${z(d.getHours())}h${z(d.getMinutes())}`; }
   return s + '.pdf';
 }
-async function makePdf(){
+/* ---------- searchable PDF ----------
+   Each page is read in full (Portuguese, on the device) as soon as it is added, one page at a
+   time in the background. At export, every word goes into the PDF as invisible text sitting
+   exactly over its picture, so the PDF can be searched and its text selected and copied. */
+let ocrChain = Promise.resolve();
+function readPage(p){
+  if (p.ocr && p.ocr.for === p.out) return p.ocr.done;
+  const out = p.out, job = { for: out, words: null };
+  job.done = ocrChain = ocrChain.then(async () => {
+    if (p.out !== out) return;           // page changed meanwhile: a newer job will run
+    const worker = await getOcr();
+    const s = Math.min(1, 1800 / out.width), c = newCanvas(Math.round(out.width * s), Math.round(out.height * s));
+    c.getContext('2d').drawImage(out, 0, 0, c.width, c.height);
+    const { data } = await worker.recognize(c, {}, { text: true, blocks: true });
+    const words = [];
+    for (const b of data.blocks || []) for (const pa of b.paragraphs || []) for (const l of pa.lines || []) for (const w of l.words || [])
+      if (w.text && w.text.trim() && w.confidence >= 20) words.push({ t: w.text.trim(), x0: w.bbox.x0, y0: w.bbox.y0, x1: w.bbox.x1, y1: w.bbox.y1 });
+    job.words = words; job.w = c.width; job.h = c.height; job.text = data.text || '';
+  }).catch(err => { console.error(err); job.failed = true; });
+  p.ocr = job;
+  return job.done;
+}
+function readPagesInBackground(){ if (opt.search === 'on' && window.Tesseract) pages.forEach(p => { if (p.out) readPage(p); }); }
+// the PDF's standard font only knows Latin-1 (accents included); anything else is simplified
+const latin1 = t => t.replace(/[‘’]/g, "'").replace(/[“”]/g, '"').replace(/[–—]/g, '-').replace(/[^\x20-\x7e\xa0-\xff]/g, ch => ch.normalize('NFD').replace(/[^\x20-\x7e]/g, '') || '');
+function addTextLayer(doc, ocr, x, y, iw, ih){
+  if (!ocr || !ocr.words || !ocr.words.length) return;
+  const fx = iw / ocr.w, fy = ih / ocr.h, PT = 72 / 25.4;
+  doc.setFont('helvetica', 'normal');
+  for (const w of ocr.words){
+    const txt = latin1(w.t); if (!txt) continue;
+    const hmm = (w.y1 - w.y0) * fy, wmm = (w.x1 - w.x0) * fx, size = Math.max(1, hmm * PT * .95);
+    doc.setFontSize(size);
+    const natural = doc.getTextWidth(txt) || 1;
+    doc.text(txt, x + w.x0 * fx, y + w.y1 * fy - hmm * .18, { renderingMode: 'invisible', horizontalScale: Math.max(.2, Math.min(5, wmm / natural)) });
+  }
+}
+async function makePdf(onStep = () => {}){
   const { jsPDF } = window.jspdf, cfg = Q[opt.q]; let doc = null;
   for (const p of pages){
     let c = p.out; const s = Math.min(1, cfg.max / Math.max(c.width, c.height));
@@ -432,6 +470,10 @@ async function makePdf(){
     const o = land ? 'l' : 'p';
     if (!doc) doc = new jsPDF({ unit: 'mm', format: [pw, ph], orientation: o, compress: true }); else doc.addPage([pw, ph], o);
     doc.addImage(c.toDataURL('image/jpeg', p.filter === 'pb' ? Math.min(cfg.q, .6) : cfg.q), 'JPEG', (pw - iw) / 2, (ph - ih) / 2, iw, ih, undefined, 'FAST');
+    if (opt.search === 'on' && window.Tesseract){
+      if (!(p.ocr && p.ocr.for === p.out && p.ocr.words)){ onStep(`Lendo o texto ${pages.indexOf(p) + 1}/${pages.length}…`); await readPage(p); }
+      addTextLayer(doc, p.ocr, (pw - iw) / 2, (ph - ih) / 2, iw, ih);
+    }
   }
   const name = cleanName($('#fname').value);
   doc.setProperties({ title: name.replace(/\.pdf$/, ''), creator: 'Digitalizador' });
@@ -444,7 +486,7 @@ async function exportWith(btn, action){
   if (!pages.length) return;
   if (!window.jspdf){ toast('O gerador de PDF não carregou. Feche e abra o app de novo.'); return; }
   const label = btn.innerHTML; btn.disabled = true; btn.textContent = 'Gerando…'; await tick();
-  try { const r = await makePdf(); await action(r); }
+  try { const r = await makePdf(t => { btn.textContent = t; }); await action(r); }
   catch (err) { if (err && err.name === 'AbortError') toast('Envio cancelado.'); else { console.error(err); toast('Erro ao gerar o PDF. Tente a qualidade "Leve".'); } }
   finally { btn.disabled = false; btn.innerHTML = label; }
 }

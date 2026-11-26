@@ -334,10 +334,13 @@ function textAngle(c){
   return { angle: bestA, sideways: bestV > best * 1.6 };
 }
 /* ---------- page curl ----------
-   A sheet that is bowed or lifted makes the lines of text bend. Every long line of ink
-   (text line, rule, table border) is traced across the page; all of them together give a
-   smooth vertical displacement D(x, y). Each line is assumed to be straight in reality, so
-   the page is resampled at y + D(x, y) to lay it flat. */
+   A sheet that is bowed, lifted or folded makes the printed lines bend. Every run of print
+   (a text line, or a piece of one in a column layout, a rule, a table border) is traced across
+   the page. Long lines that cross the middle set the reference: each should be straight, so
+   how far it strays from its own height at the middle is the local bend. Shorter pieces (a
+   column of figures) are then fitted onto that and add their own detail. The bends are spread
+   over a coarse grid (pull-push), which gives a smooth map of how much each spot moved up or
+   down, and the page is resampled through that map to lay it flat. */
 function dewarp(c){
   const s = Math.min(1, 1000 / c.width), w = Math.round(c.width * s), h = Math.round(c.height * s);
   const t = newCanvas(w, h), tx = t.getContext('2d', { willReadFrequently: true }); tx.drawImage(c, 0, 0, w, h);
@@ -345,13 +348,13 @@ function dewarp(c){
   const g = new Float32Array(n); for (let i = 0; i < n; i++) g[i] = .299*d[i*4] + .587*d[i*4+1] + .114*d[i*4+2];
   const bg = boxBlur(g, w, h, 15);
   const ink = new Uint8Array(n); for (let i = 0; i < n; i++) ink[i] = g[i] < bg[i] - 28 ? 1 : 0;
-  // smear ink sideways so the words of one line join into a single long strip
+  // smear ink sideways so the words of one line join into a single strip
   const R = Math.round(w * .012), sm = new Uint8Array(n);
   for (let y = 0; y < h; y++){ let last = -1e9;
     for (let x = 0; x < w; x++){ if (ink[y*w+x]) last = x; if (x - last <= R) sm[y*w+x] = 1; }
     last = 1e9; for (let x = w - 1; x >= 0; x--){ if (ink[y*w+x]) last = x; if (last - x <= R) sm[y*w+x] = 1; } }
-  // trace each strip: its centre height in 32 vertical bands
-  const NB = 32, lab = new Int32Array(n), st = new Int32Array(n), samples = [];
+  // trace each strip: its centre height in bands 1/48 of the page wide
+  const NB = 48, lab = new Int32Array(n), st = new Int32Array(n), strips = [];
   let cur = 0;
   for (let i = 0; i < n; i++){
     if (!sm[i] || lab[i]) continue;
@@ -362,71 +365,61 @@ function dewarp(c){
       if (x < w-1 && sm[p+1] && !lab[p+1]){ lab[p+1] = cur; st[sp++] = p+1; }
       if (p >= w && sm[p-w] && !lab[p-w]){ lab[p-w] = cur; st[sp++] = p-w; }
       if (p < n-w && sm[p+w] && !lab[p+w]){ lab[p+w] = cur; st[sp++] = p+w; } }
-    if (x1 - x0 < w * .22 || y1 - y0 > h * .05 || y1 - y0 < 2) continue;
+    if (x1 - x0 < w * .1 || y1 - y0 < 2 || y1 - y0 > h * ((x1 - x0) > w * .5 ? .08 : .05)) continue;
     const sy = new Float64Array(NB), sn = new Int32Array(NB);
     for (const p of pix){ if (!ink[p]) continue; const b = Math.min(NB - 1, ((p % w) / w * NB) | 0); sy[b] += (p / w) | 0; sn[b]++; }
     const line = [];
-    for (let b = 0; b < NB; b++) if (sn[b] >= 4) line.push({ x: (b + .5) / NB - .5, y: sy[b] / sn[b] / h - .5 });
-    if (line.length < 6) continue;
-    // printed lines are smooth; handwriting and stamps wobble. Keep only strips that follow
-    // their own gentle curve (quadratic) within a small margin
-    const M = [[0,0,0],[0,0,0],[0,0,0]], V = [0,0,0];
-    for (const p of line){ const r = [1, p.x, p.x * p.x]; for (let a = 0; a < 3; a++){ V[a] += r[a] * p.y; for (let b = 0; b < 3; b++) M[a][b] += r[a] * r[b]; } }
-    const qf = solve(M, V);
-    const wob = Math.sqrt(line.reduce((a, p) => a + (p.y - qf[0] - qf[1]*p.x - qf[2]*p.x*p.x) ** 2, 0) / line.length);
-    if (wob * h > 1.6) continue;
-    samples.push(line);
+    for (let b = 0; b < NB; b++) if (sn[b] >= 3) line.push({ x: (b + .5) / NB - .5, y: sy[b] / sn[b] / h - .5 });
+    if (line.length < 4) continue;
+    // printed lines are smooth; handwriting and stamps wobble. Keep strips that follow their own
+    // gentle curve (a cubic, or a straight line for short ones) within a pixel or two
+    const deg = line.length >= 8 ? 3 : 1, K = deg + 1, M = Array.from({ length: K }, () => new Array(K).fill(0)), V = new Array(K).fill(0);
+    for (const p of line){ for (let a = 0; a < K; a++){ V[a] += p.x ** a * p.y; for (let b = 0; b < K; b++) M[a][b] += p.x ** (a + b); } }
+    for (let a = 0; a < K; a++) M[a][a] += 1e-9;
+    const cf = solve(M, V), at = x => cf.reduce((acc, k, i) => acc + k * x ** i, 0);
+    const wob = Math.sqrt(line.reduce((a, p) => a + (p.y - at(p.x)) ** 2, 0) / line.length);
+    // long runs (rules, full lines) carry the most information and are allowed a little more
+    if (wob * h > ((x1 - x0) > w * .5 ? 3.5 : 2.2)) continue;
+    strips.push({ line, at, minX: line[0].x, maxX: line[line.length - 1].x });
   }
-  if (samples.length < 6) return c;
-  // least squares: y_obs = Y_k (each line's flat height) + sum a_mn x^m y^n, m = 1..3, n = 0..2
-  const terms = []; for (let m = 1; m <= 3; m++) for (let k = 0; k <= 2; k++) terms.push([m, k]);
-  const fit = (lines) => {
-    const K = lines.length, U = K + terms.length, A = Array.from({ length: U }, () => new Float64Array(U)), B = new Float64Array(U);
-    lines.forEach((line, k) => {
-      const ym = line.reduce((a, p) => a + p.y, 0) / line.length;
-      for (const p of line){
-        const row = new Float64Array(U); row[k] = 1;
-        terms.forEach(([m, e], j) => { row[K + j] = p.x ** m * ym ** e; });
-        for (let a = 0; a < U; a++){ if (!row[a]) continue; B[a] += row[a] * p.y; for (let b2 = 0; b2 < U; b2++) A[a][b2] += row[a] * row[b2]; }
-      }
-    });
-    for (let a = 0; a < U; a++) A[a][a] += 1e-9;
-    const sol = solve(A.map(r => Array.from(r)), Array.from(B));
-    return { coef: sol.slice(K), Y: sol.slice(0, K) };
-  };
-  let res = fit(samples);
-  // drop strips that disagree (a logo, a slanted signature) and fit again
-  const D = (x, y, coef) => terms.reduce((a, [m, e], j) => a + coef[j] * x ** m * y ** e, 0);
-  const err = samples.map((line, k) => { const ym = line.reduce((a, p) => a + p.y, 0) / line.length;
-    return line.reduce((a, p) => a + Math.abs(p.y - res.Y[k] - D(p.x, ym, res.coef)), 0) / line.length; });
-  const med = err.slice().sort((a, b) => a - b)[err.length >> 1] || 0;
-  const keep = samples.filter((_, k) => err[k] <= Math.max(med * 3, .0015));
-  if (keep.length >= 4 && keep.length < samples.length) res = fit(keep);
-  const coef = res.coef, used = keep.length >= 4 && keep.length < samples.length ? keep : samples;
-  // does the model really explain a bend? compare how far the lines stray from flat, before and after
+  if (strips.length < 6) return c;
+  // The map is found by alternating two easy steps: (1) with the current map, each strip's flat
+  // height is the average of its points minus the map; (2) with those heights, what is left
+  // over at each point is the map, averaged per grid cell and filled in smoothly. The middle
+  // column of the page is held at zero so the page does not slide as a whole.
+  const GW = 32, GH = 44;
+  const at2 = (F, x, y) => { const fx = Math.max(0, Math.min(GW - 1.001, (x + .5) * (GW - 1))), fy = Math.max(0, Math.min(GH - 1.001, (y + .5) * (GH - 1)));
+    const x0 = fx | 0, y0 = fy | 0, tx2 = fx - x0, ty2 = fy - y0, i = y0 * GW + x0;
+    return (F[i] * (1 - tx2) + F[i+1] * tx2) * (1 - ty2) + (F[i+GW] * (1 - tx2) + F[i+GW+1] * tx2) * ty2; };
+  const cell = (x, y) => Math.max(0, Math.min(GH - 1, Math.round((y + .5) * (GH - 1)))) * GW + Math.max(0, Math.min(GW - 1, Math.round((x + .5) * (GW - 1))));
+  let F = new Float32Array(GW * GH);
+  const heights = () => strips.map(st => st.line.reduce((a, p) => a + p.y - at2(F, p.x, p.y), 0) / st.line.length);
+  for (let it = 0; it < 12; it++){
+    const Y = heights(), sum = new Float32Array(GW * GH), num = new Float32Array(GW * GH);
+    strips.forEach((st, k) => { for (const p of st.line){ const q = cell(p.x, p.y); sum[q] += p.y - Y[k]; num[q] += 1; } });
+    const v = new Float32Array(GW * GH), known = new Uint8Array(GW * GH);
+    for (let q = 0; q < v.length; q++) if (num[q]){ v[q] = sum[q] / num[q]; known[q] = 1; }
+    const G = boxBlur(pullPush(v, known, GW, GH), GW, GH, 1);
+    // hold the middle column at zero
+    for (let r = 0; r < GH; r++){ const m = (G[r*GW + (GW >> 1) - 1] + G[r*GW + (GW >> 1)]) / 2; for (let k = 0; k < GW; k++) G[r*GW + k] -= m; }
+    F = G;
+  }
+  // straight before, straight after? residual of each strip around a straight horizontal line
+  const Y = heights();
   let before = 0, after = 0, cnt = 0;
-  used.forEach(line => { const ym = line.reduce((a, p) => a + p.y, 0) / line.length;
-    let off = 0; for (const p of line) off += p.y - D(p.x, ym, coef); off /= line.length;
-    for (const p of line){ before += (p.y - ym) ** 2; after += (p.y - off - D(p.x, ym, coef)) ** 2; cnt++; } });
-  before = Math.sqrt(before / cnt) * c.height; after = Math.sqrt(after / cnt) * c.height;
-  if (self.__dbgOn) self.__dewarpGain = { before: +before.toFixed(1), after: +after.toFixed(1) };
-  if (before < c.height * .0013 || after > before * .45) return c;
-  // how much it would move things; skip when the page is already flat or the fit is implausible
-  let maxD = 0, minD = 0;
-  for (let gy = -.45; gy <= .45; gy += .05) for (let gx = -.5; gx <= .5; gx += .05){ const v = D(gx, gy, coef) - D(0, gy, coef); if (v > maxD) maxD = v; if (v < minD) minD = v; }
-  const span = maxD - minD;
-  if (self.__dbgOn) self.__dewarpInfo = { lines: samples.length, kept: keep.length, span: +(span * c.height).toFixed(1) };
-  if (span < .0025 || span > .08) return c;
-  // resample full size: for each column, D is a quadratic in y (D is zero on the centre column)
+  strips.forEach((st, k) => { const m = st.line.reduce((a, p) => a + p.y, 0) / st.line.length;
+    for (const p of st.line){ before += (p.y - m) ** 2; after += (p.y - Y[k] - at2(F, p.x, p.y)) ** 2; cnt++; } });
+  before = Math.sqrt(before / cnt); after = Math.sqrt(after / cnt);
+  let maxD = 0; for (let q = 0; q < F.length; q++) maxD = Math.max(maxD, Math.abs(F[q]));
+  if (self.__dbgOn) self.__dewarpInfo = { strips: strips.length, before: +(before * c.height).toFixed(1), after: +(after * c.height).toFixed(1), maxD: +(maxD * c.height).toFixed(1) };
+  if (before < .0013 || after > before * .5 || maxD > .06) return c;
+  // resample at full size through the map
   const W = c.width, H = c.height, src = c.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, W, H).data;
   const out = newCanvas(W, H), oc = out.getContext('2d'), od = oc.createImageData(W, H), o = od.data;
-  for (let x = 0; x < W; x++){
-    const xn = x / W - .5;
-    const q = [0, 0, 0];
-    terms.forEach(([m, e], j) => { q[e] += coef[j] * xn ** m; });
-    for (let y = 0; y < H; y++){
-      const yn = y / H - .5, dy = (q[0] + q[1] * yn + q[2] * yn * yn) * H;
-      let sy = y + dy; const oi = (y * W + x) * 4;
+  for (let y = 0; y < H; y++){
+    const yn = y / H - .5;
+    for (let x = 0; x < W; x++){
+      const sy = y + at2(F, x / W - .5, yn) * H, oi = (y * W + x) * 4;
       if (sy < 0 || sy > H - 1.001){ o[oi] = o[oi+1] = o[oi+2] = 255; o[oi+3] = 255; continue; }
       const y0 = sy | 0, fy = sy - y0, i0 = (y0 * W + x) * 4, i1 = i0 + W * 4;
       o[oi] = src[i0] + (src[i1] - src[i0]) * fy; o[oi+1] = src[i0+1] + (src[i1+1] - src[i0+1]) * fy; o[oi+2] = src[i0+2] + (src[i1+2] - src[i0+2]) * fy; o[oi+3] = 255;

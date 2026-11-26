@@ -1,8 +1,46 @@
 // Interface of the Digitalizador: screens, crop editor, pages, PDF and file naming.
 'use strict';
 (() => {
-const { newCanvas, detectCorners, fullCorners, warp, rotate, filter, sharpness } = Engine;
-const flatten = (src, corners) => Engine.flatten(src, corners, opt.align === 'on');
+const { newCanvas, fullCorners } = Engine;
+/* ---------- heavy work off the screen's thread ----------
+   Detection, flattening and cleaning run in a Web Worker when the browser allows it
+   (OffscreenCanvas), so the screen keeps responding. A flattened page stays in the worker under
+   a key while filters are tried on it. Where there is no worker, or it fails, the same engine
+   runs here instead: same result, the screen just pauses meanwhile. */
+const Proc = (() => {
+  let w = null, ok = false, seq = 0, kseq = 0; const wait = new Map();
+  try {
+    if (typeof OffscreenCanvas !== 'undefined' && typeof createImageBitmap === 'function' && new OffscreenCanvas(1, 1).getContext('2d')){
+      w = new Worker('js/worker.js'); ok = true;
+      w.onmessage = e => { const { id, res, err } = e.data, p = wait.get(id); if (!p) return; wait.delete(id); err ? p.rej(new Error(err)) : p.res(res); };
+      w.onerror = () => { ok = false; for (const p of wait.values()) p.rej(new Error('worker')); wait.clear(); };
+    }
+  } catch { ok = false; }
+  const call = (op, a, transfer = []) => new Promise((res, rej) => { const id = ++seq; wait.set(id, { res, rej }); w.postMessage({ id, op, a }, transfer); });
+  const giveUp = err => { console.warn('trabalho em segundo plano indisponível, seguindo na tela principal', err); ok = false; };
+  const fromBitmap = bm => { const c = newCanvas(bm.width, bm.height); c.getContext('2d').drawImage(bm, 0, 0); bm.close && bm.close(); return c; };
+  const localFlatten = h => { h.canvas = Engine.flatten(h.src, h.corners, h.align); h.w = h.canvas.width; h.h = h.canvas.height; h.sharp = Engine.sharpness(h.canvas); return h; };
+  return {
+    get inWorker(){ return ok; },
+    async detect(src, size = 480){
+      if (ok) try { return await call('detect', { bitmap: await createImageBitmap(src), size }); } catch (err) { giveUp(err); }
+      return Engine.detectCorners(src, size);
+    },
+    // returns a handle for the flattened page: { w, h, sharp } plus where it lives
+    async flatten(src, corners, align){
+      const h = { src, corners: corners.map(p => ({ ...p })), align };
+      if (ok) try { const key = 'k' + (++kseq), bm = await createImageBitmap(src);
+        return Object.assign(h, { key }, await call('flatten', { key, bitmap: bm, corners: h.corners, align }, [bm])); } catch (err) { giveUp(err); }
+      return localFlatten(h);
+    },
+    async filter(h, rot, f){
+      if (h.key && ok) try { return fromBitmap(await call('filter', { key: h.key, rot, filter: f })); } catch (err) { giveUp(err); }
+      if (!h.canvas) localFlatten(h);
+      return Engine.filter(Engine.rotate(h.canvas, rot), f);
+    },
+    drop(h){ if (h && h.key && ok) call('drop', { key: h.key }).catch(() => {}); },
+  };
+})();
 const $ = s => document.querySelector(s);
 const pages = [];               // {id, src, corners, rot, filter, out, thumb}
 let uid = 0, ed = null, queue = [];
@@ -88,7 +126,7 @@ function busy(sel, on, text){ const b = $(sel); if (text) b.lastChild.textConten
 
 // detection result for a fresh photo; runs once and is cached on the page
 async function detectFor(page){
-  if (page.det === undefined){ page.det = detectCorners(page.src); if (page.det) page.corners = page.det.corners; }
+  if (page.det === undefined){ page.det = await Proc.detect(page.src); if (page.det) page.corners = page.det.corners; }
   return page.det;
 }
 async function runDetect(){
@@ -101,10 +139,10 @@ async function runDetect(){
 }
 $('#cropReset').onclick = runDetect;
 $('#cropFull').onclick = () => { ed.corners = fullCorners(ed.src); drawCrop(); };
-$('#cropCancel').onclick = () => { ed = null; nextInQueue() || backToStart(); };
+$('#cropCancel').onclick = () => { if (ed) Proc.drop(ed.warped); ed = null; nextInQueue() || backToStart(); };
 $('#cropOk').onclick = async () => {
   busy('#cropBusy', true, 'Recortando…'); await tick();
-  ed.warped = flatten(ed.src, ed.corners); ed.cache = {};
+  Proc.drop(ed.warped); ed.warped = await Proc.flatten(ed.src, ed.corners, opt.align === 'on'); ed.cache = {};
   busy('#cropBusy', false);
   openFinish();
 };
@@ -112,12 +150,12 @@ $('#cropOk').onclick = async () => {
 /* ---------- finish ---------- */
 function openFinish(){
   show('finish');
-  if (ed.warped){ const sh = sharpness(ed.warped); if (sh !== null && sh < .5) toast('A foto parece tremida ou fora de foco. Se o texto ficar difícil de ler, fotografe de novo com o celular parado.', 6000); } $('#finOk').textContent = pages.includes(ed.page) ? 'Salvar alterações' : 'Adicionar página';
+  if (ed.warped){ const sh = ed.warped.sharp; if (sh !== null && sh !== undefined && sh < .5) toast('A foto parece tremida ou fora de foco. Se o texto ficar difícil de ler, fotografe de novo com o celular parado.', 6000); } $('#finOk').textContent = pages.includes(ed.page) ? 'Salvar alterações' : 'Adicionar página';
   renderFinish();
 }
 async function processed(){
   const key = ed.filter + ':' + ed.rot;
-  if (!ed.cache[key]){ busy('#finBusy', true); await tick(); ed.cache[key] = filter(rotate(ed.warped, ed.rot), ed.filter); busy('#finBusy', false); }
+  if (!ed.cache[key]){ busy('#finBusy', true); await tick(); ed.cache[key] = await Proc.filter(ed.warped, ed.rot, ed.filter); busy('#finBusy', false); }
   return ed.cache[key];
 }
 async function renderFinish(){
@@ -131,7 +169,7 @@ $('#finOk').onclick = async () => {
   const p = ed.page; p.corners = ed.corners; p.rot = ed.rot; p.filter = ed.filter; p.out = await processed();
   p.thumb = thumbOf(p.out);
   const isNew = !pages.includes(p); if (isNew) pages.push(p);
-  ed = null; render(); if (!nextInQueue()) backToStart();
+  Proc.drop(ed.warped); ed = null; render(); if (!nextInQueue()) backToStart();
   toast(isNew ? `Página ${pages.indexOf(p) + 1} adicionada` : 'Página atualizada');
 };
 function thumbOf(c){ const s = 320 / Math.max(c.width, c.height), t = newCanvas(Math.round(c.width*s), Math.round(c.height*s)); t.getContext('2d').drawImage(c, 0, 0, t.width, t.height); return t.toDataURL('image/jpeg', .7); }
@@ -148,7 +186,7 @@ async function openPhoto(page){
   if (r) ed.corners = r.corners.map(p => ({...p}));
   if (r && r.confident && opt.auto === 'on'){
     busy('#cropBusy', true, 'Recortando…'); await tick();
-    ed.warped = flatten(ed.src, ed.corners); busy('#cropBusy', false);
+    ed.warped = await Proc.flatten(ed.src, ed.corners, opt.align === 'on'); busy('#cropBusy', false);
     openFinish(); toast('Bordas ajustadas automaticamente. Toque em "Bordas" para corrigir.', 3600);
     return;
   }
@@ -173,7 +211,7 @@ async function intake(files){
       const page = { id: ++uid, src, corners: fullCorners(src, .06), rot: 0, filter: DEFAULT_FILTER };
       const r = await detectFor(page);
       if (r && r.confident && opt.auto === 'on'){
-        page.out = filter(flatten(src, page.corners), page.filter); page.thumb = thumbOf(page.out);
+        const h = await Proc.flatten(src, page.corners, opt.align === 'on'); page.out = await Proc.filter(h, 0, page.filter); Proc.drop(h); page.thumb = thumbOf(page.out);
         pages.push(page); done++; render();
       } else queue.push(page);
     } catch { /* skip unreadable file */ }
@@ -222,13 +260,14 @@ function stopCamera(){
   cam.stream = cam.track = null; video.srcObject = null;
 }
 function closeCamera(){ stopCamera(); cam.session = false; }
-function loopDetect(){
+async function loopDetect(){
   if ($('#cam').hidden || cam.busy) return;
   const vw = video.videoWidth, vh = video.videoHeight, now = performance.now();
   if (vw && vh){
     const s = 320 / Math.max(vw, vh), f = newCanvas(Math.round(vw * s), Math.round(vh * s));
     f.getContext('2d').drawImage(video, 0, 0, f.width, f.height);
-    const r = detectCorners(f, 320);
+    const r = await Proc.detect(f, 320);
+    if ($('#cam').hidden || cam.busy) return;
     if (r){
       const q = r.corners.map(p => ({ x: p.x / f.width, y: p.y / f.height }));
       const moved = cam.quad ? Math.max(...q.map((p, i) => Math.hypot(p.x - cam.quad[i].x, p.y - cam.quad[i].y))) : 1;
@@ -327,7 +366,7 @@ let armT;
 $('#grid').onclick = async e => {
   const b = e.target.closest('button'); if (!b) return;
   const i = +b.closest('.card').dataset.i, a = b.dataset.a;
-  if (a === 'e'){ const p = pages[i]; startEdit(p); busy('#finBusy', true); show('finish'); await tick(); ed.warped = flatten(p.src, p.corners); ed.cache[p.filter + ':' + p.rot] = p.out; busy('#finBusy', false); openFinish(); }
+  if (a === 'e'){ const p = pages[i]; startEdit(p); busy('#finBusy', true); show('finish'); await tick(); ed.warped = await Proc.flatten(p.src, p.corners, opt.align === 'on'); ed.cache[p.filter + ':' + p.rot] = p.out; busy('#finBusy', false); openFinish(); }
   if (a === 'l' && i > 0){ [pages[i-1], pages[i]] = [pages[i], pages[i-1]]; render(); }
   if (a === 'r' && i < pages.length - 1){ [pages[i+1], pages[i]] = [pages[i], pages[i+1]]; render(); }
   if (a === 'd'){

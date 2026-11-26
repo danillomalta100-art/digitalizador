@@ -1,8 +1,8 @@
 // Keeps the app working offline. Bump VERSION whenever any file changes.
 // The page itself is fetched from the network first, so phones pick up a new
 // version as soon as they are online; the copies here are the offline fallback.
-const VERSION = 'digitalizador-v13';
-const FILES = ['./', 'index.html', 'js/engine.js', 'js/app.js', 'jspdf.umd.min.js', 'ocr/tesseract.min.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'icon-maskable-512.png', 'apple-touch-icon.png'];
+const VERSION = 'digitalizador-v14';
+const FILES = ['./', 'index.html', 'js/engine.js', 'js/app.js', 'js/worker.js', 'jspdf.umd.min.js', 'ocr/tesseract.min.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'icon-maskable-512.png', 'apple-touch-icon.png'];
 
 self.addEventListener('install', e => {
   // cache: 'reload' skips the browser's own HTTP cache, so the new files are really new

@@ -139,7 +139,7 @@ details.more[open] summary{margin-bottom:10px}
       <button id="sampleBtn" class="ghost" type="button">Testar com uma foto de exemplo</button>
     </div>
     <div class="grid" id="grid"></div>
-    <div class="note" id="privacy"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg><span>Tudo é processado neste celular. Nenhuma imagem é enviada para a internet. As páginas somem ao fechar o app, então salve o PDF antes. <b id="appVersion">Versão 8</b></span></div>
+    <div class="note" id="privacy"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg><span>Tudo é processado neste celular. Nenhuma imagem é enviada para a internet. As páginas somem ao fechar o app, então salve o PDF antes. <b id="appVersion">Versão 9</b></span></div>
   </main>
   <footer class="actions pad">
     <div class="row">
@@ -395,11 +395,12 @@ function detectCorners(src){
     if (q.some(p => p.x < -w*.04 || p.y < -h*.04 || p.x > w*1.04 || p.y > h*1.04)) return;
     q = orderQuad(q.map(p => ({ x: Math.max(0, Math.min(w, p.x)), y: Math.max(0, Math.min(h, p.y)) })));
     let area = 0; for (let i = 0; i < 4; i++){ const a = q[i], b = q[(i+1)%4]; area += a.x*b.y - b.x*a.y; } area = Math.abs(area) / 2;
-    const qf = area / n; if (qf < .12 || qf > .985 || !anglesOk(q)) return;
+    const qf = area / n; if (qf < .04 || qf > .985 || !anglesOk(q)) return;
     for (let i = 0; i < 4; i++){ if (cross(q[i], q[(i+1)%4], q[(i+2)%4]) <= 0) return; }   // convex, clockwise
     const v = validate(q);
     const score = Math.sqrt(qf) * v.avg ** 2 * (v.sup > .4 ? 1 : .4) * (v.rough < 6 ? 1 : v.rough < 10 ? .6 : .25) * (v.contrast > 4 ? 1 : v.contrast > -6 ? .6 : .2) * (v.minC > -8 ? 1 : .3);
-    const confident = qf > .2 && v.sup >= .55 && v.avg >= .72 && v.rough < 7 && v.contrast > 4 && v.minC > -4 && v.outside > .55;
+    // a small sheet (receipt, card) is trusted only when its edges are clear all round
+    const confident = qf > (v.sup >= .7 && v.avg >= .85 ? .04 : .2) && v.sup >= .55 && v.avg >= .72 && v.rough < 7 && v.contrast > 4 && v.minC > -4 && v.outside > .55;
     cands.push({ q, qf, v, score, confident, kind });
   };
 
@@ -457,7 +458,7 @@ function detectCorners(src){
   for (let i = 0; i < n; i++){ bright[i] = g[i] > t ? 1 : 0; dark[i] = 1 - bright[i]; }
   for (const walls of [...masks, dark, bright]){
     const r = largestEnclosed(walls, w, h);
-    if (!r.id || r.area / n < .1 || r.area / n > .97) continue;
+    if (!r.id || r.area / n < .04 || r.area / n > .97) continue;
     const pts = [];
     for (let yy = 0; yy < h; yy++){ let a = -1, b = -1;
       for (let xx = 0; xx < w; xx++) if (r.lab[yy*w+xx] === r.id){ if (a < 0) a = xx; b = xx; }
@@ -672,8 +673,11 @@ if (window.__dbgOn) window.__dewarp = dewarp;
 function straighten(c){
   if (opt.align !== 'on') return c;
   const r = textAngle(c);
-  if (r && r.sideways) c = rotate(c, 1);
-  const r2 = r && r.sideways ? textAngle(c) : r;
+  // only a landscape crop can be a portrait page lying on its side; a tall strip (a receipt)
+  // is never turned, whatever its columns of figures suggest
+  const turn = r && r.sideways && c.width > c.height * 1.15;
+  if (turn) c = rotate(c, 1);
+  const r2 = turn ? textAngle(c) : r;
   if (r2 && Math.abs(r2.angle) >= .15 && Math.abs(r2.angle) <= 5.9){
     const o = newCanvas(c.width, c.height), x = o.getContext('2d');
     // fill with the paper's own tone so the corners don't show
@@ -792,13 +796,27 @@ function whiten(c, strong){
   for (let i = 0; i < n; i++) hist[(d[i*4] + d[i*4+1] + d[i*4+2]) / 3 | 0]++;
   let bp = 0, acc = 0; for (; bp < 255; bp++){ acc += hist[bp]; if (acc > n * .015) break; }
   bp = Math.min(bp, 110);
+  // faint print (thermal receipts, worn copies): when even the ink sits in light grey, the black
+  // point moves up to it so the print turns dark, and the show-through cleanup below is skipped
+  // because it would erase that same pale ink
+  let faint = false;
+  { const ink = new Uint32Array(256); let inkN = 0;
+    for (let i = 0; i < n; i++){ const m = (d[i*4] + d[i*4+1] + d[i*4+2]) / 3 | 0; if (m < 225){ ink[m]++; inkN++; } }
+    if (inkN > n * .002){
+      const q = f => { let a = 0; for (let v = 0; v < 256; v++){ a += ink[v]; if (a >= inkN * f) return v; } return 255; };
+      const ink10 = q(.1), inkMed = q(.5);
+      if (inkMed > 125){ faint = true; bp = Math.max(bp, Math.min(ink10, inkMed - 25)); }
+    } }
   // two tone curves: grey pixels get a white point below 255, so paper grain and leftovers of
   // light turn clean white; coloured pixels (stamps, pen, logos) keep a gentler curve so pale
   // ink does not fade away
   const lut = new Uint8ClampedArray(256), lutC = new Uint8ClampedArray(256);
   for (let v = 0; v < 256; v++){
     const t = Math.min(1, Math.max(0, (v - bp) / (236 - bp))), tc = Math.min(1, Math.max(0, (v - bp) / (252 - bp)));
-    lut[v] = 255 * Math.pow(t, 1.3); lutC[v] = 255 * Math.pow(tc, 1.15);
+    // faint print: whiter white point kept further from the ink and a curve that darkens the
+    // middle tones, so thin pale strokes stay whole instead of breaking up
+    const tf = Math.min(1, Math.max(0, (v - bp) / (250 - bp)));
+    lut[v] = faint ? 255 * Math.pow(tf, .7) : 255 * Math.pow(t, 1.3); lutC[v] = 255 * Math.pow(tc, 1.15);
   }
   for (let i = 0; i < n; i++){
     const p = i * 4, sat0 = Math.max(d[p], d[p+1], d[p+2]) - Math.min(d[p], d[p+1], d[p+2]), k = Math.min(1, Math.max(0, (sat0 - 18) / 30));
@@ -807,7 +825,7 @@ function whiten(c, strong){
     if (m > 238 && k < .5){ d[p] = d[p+1] = d[p+2] = 255; continue; }
     // show-through from the back of the sheet: pale and colourless, so it fades to paper;
     // black ink, blue pen and stamps (saturated) are left alone
-    if (strong && m > 165){ const sat = Math.max(r0, g0, b0) - Math.min(r0, g0, b0);
+    if (strong && !faint && m > 165){ const sat = Math.max(r0, g0, b0) - Math.min(r0, g0, b0);
       if (sat < 28){ const t = Math.min(1, (m - 165) / 40); r0 += (255 - r0) * t; g0 += (255 - g0) * t; b0 += (255 - b0) * t; } }
     d[p] = m + (r0 - m) * 1.25; d[p+1] = m + (g0 - m) * 1.25; d[p+2] = m + (b0 - m) * 1.25;
   }

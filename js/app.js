@@ -7,7 +7,7 @@ const $ = s => document.querySelector(s);
 const pages = [];               // {id, src, corners, rot, filter, out, thumb}
 let uid = 0, ed = null, queue = [];
 const opt = { size: 'a4', q: 'padrao', auto: 'on', align: 'on', ocr: 'on', search: 'on' };
-const views = ['home','cam','crop','finish'];
+const views = ['home','lib','cam','crop','finish'];
 const show = v => views.forEach(id => $('#'+id).hidden = id !== v);
 const tick = () => new Promise(r => requestAnimationFrame(() => setTimeout(r, 16)));
 const DEFAULT_FILTER = 'auto';
@@ -309,7 +309,7 @@ const ic = {
   d: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M10 11v6m4-6v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>'
 };
 function render(){
-  const n = pages.length; updateCamCount(); setTimeout(readPagesInBackground, 1500);
+  const n = pages.length; updateCamCount(); setTimeout(readPagesInBackground, 1500); saveDraftSoon();
   $('#count').textContent = n === 1 ? '1 página' : `${n} páginas`;
   $('#empty').hidden = n > 0; $('#exportBox').hidden = n === 0;
   $('#grid').innerHTML = pages.map((p, i) => `
@@ -349,7 +349,7 @@ try { if (localStorage.getItem('dig.ocr') === 'off'){ opt.ocr = 'off'; $('#segOc
    turned into a name: kind of document + case number + the company answering, when found. */
 let nameAuto = true, ocrFor = null, ocrWorker = null;
 const setHint = t => { $('#nameHint').textContent = t; };
-$('#fname').addEventListener('input', () => { nameAuto = !$('#fname').value.trim(); setHint(''); });
+$('#fname').addEventListener('input', () => { nameAuto = !$('#fname').value.trim(); setHint(''); saveDraftSoon(); });
 const DOC_TYPES = [
   [/resposta\s+(a|ao|a\s+reclama)/, 'Resposta'], [/defesa/, 'Defesa'], [/impugna/, 'Impugnacao'],
   [/contesta/, 'Contestacao'], [/contrarraz/, 'Contrarrazoes'], [/recurso/, 'Recurso'],
@@ -458,9 +458,9 @@ function addTextLayer(doc, ocr, x, y, iw, ih){
     doc.text(txt, x + w.x0 * fx, y + w.y1 * fy - hmm * .18, { renderingMode: 'invisible', horizontalScale: Math.max(.2, Math.min(5, wmm / natural)) });
   }
 }
-async function makePdf(onStep = () => {}){
+async function makePdf(onStep = () => {}, list = pages, fileName = cleanName($('#fname').value)){
   const { jsPDF } = window.jspdf, cfg = Q[opt.q]; let doc = null;
-  for (const p of pages){
+  for (const p of list){
     let c = p.out; const s = Math.min(1, cfg.max / Math.max(c.width, c.height));
     if (s < 1){ const t = newCanvas(Math.round(c.width*s), Math.round(c.height*s)); t.getContext('2d').drawImage(c, 0, 0, t.width, t.height); c = t; }
     const land = c.width > c.height; let pw, ph;
@@ -471,11 +471,11 @@ async function makePdf(onStep = () => {}){
     if (!doc) doc = new jsPDF({ unit: 'mm', format: [pw, ph], orientation: o, compress: true }); else doc.addPage([pw, ph], o);
     doc.addImage(c.toDataURL('image/jpeg', p.filter === 'pb' ? Math.min(cfg.q, .6) : cfg.q), 'JPEG', (pw - iw) / 2, (ph - ih) / 2, iw, ih, undefined, 'FAST');
     if (opt.search === 'on' && window.Tesseract){
-      if (!(p.ocr && p.ocr.for === p.out && p.ocr.words)){ onStep(`Lendo o texto ${pages.indexOf(p) + 1}/${pages.length}…`); await readPage(p); }
+      if (!(p.ocr && p.ocr.for === p.out && p.ocr.words)){ onStep(`Lendo o texto ${list.indexOf(p) + 1}/${list.length}…`); await readPage(p); }
       addTextLayer(doc, p.ocr, (pw - iw) / 2, (ph - ih) / 2, iw, ih);
     }
   }
-  const name = cleanName($('#fname').value);
+  const name = fileName;
   doc.setProperties({ title: name.replace(/\.pdf$/, ''), creator: 'Digitalizador' });
   const blob = doc.output('blob'), kb = blob.size / 1024;
   return { blob, name, size: kb > 1024 ? (kb/1024).toFixed(1).replace('.', ',') + ' MB' : Math.round(kb) + ' KB' };
@@ -486,7 +486,7 @@ async function exportWith(btn, action){
   if (!pages.length) return;
   if (!window.jspdf){ toast('O gerador de PDF não carregou. Feche e abra o app de novo.'); return; }
   const label = btn.innerHTML; btn.disabled = true; btn.textContent = 'Gerando…'; await tick();
-  try { const r = await makePdf(t => { btn.textContent = t; }); await action(r); }
+  try { const r = await makePdf(t => { btn.textContent = t; }); await action(r); saveToLibrary(r.name).catch(err => console.error(err)); }
   catch (err) { if (err && err.name === 'AbortError') toast('Envio cancelado.'); else { console.error(err); toast('Erro ao gerar o PDF. Tente a qualidade "Leve".'); } }
   finally { btn.disabled = false; btn.innerHTML = label; }
 }
@@ -512,6 +512,140 @@ if ('serviceWorker' in navigator){
   addEventListener('load', () => navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {}));
 }
 
+/* ---------- storage on the device ----------
+   IndexedDB keeps two things, only on this phone: the pages being worked on (a draft, so closing
+   the app loses nothing) and every PDF that was downloaded or sent (the library), with its pages
+   and the text read from them so it can be searched later. */
+const DB = (() => {
+  let dbp = null;
+  const open = () => dbp || (dbp = new Promise((res, rej) => {
+    const r = indexedDB.open('digitalizador', 1);
+    r.onupgradeneeded = () => { const db = r.result; db.createObjectStore('draft'); db.createObjectStore('docs', { keyPath: 'id' }); };
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  }));
+  const run = (store, mode, fn) => open().then(db => new Promise((res, rej) => {
+    const tx = db.transaction(store, mode), st = tx.objectStore(store); let out;
+    Promise.resolve(fn(st)).then(r => { out = r; });
+    tx.oncomplete = () => res(out && out.result !== undefined ? out.result : out); tx.onerror = () => rej(tx.error); tx.onabort = () => rej(tx.error);
+  }));
+  return {
+    get: (store, key) => run(store, 'readonly', st => st.get(key)),
+    put: (store, val, key) => run(store, 'readwrite', st => { key === undefined ? st.put(val) : st.put(val, key); }),
+    del: (store, key) => run(store, 'readwrite', st => { st.delete(key); }),
+    all: store => run(store, 'readonly', st => st.getAll()),
+  };
+})();
+const toBlob = (c, q = .85) => new Promise(r => c.toBlob(r, 'image/jpeg', q));
+async function blobToCanvas(b){ const bm = await createImageBitmap(b), c = newCanvas(bm.width, bm.height); c.getContext('2d').drawImage(bm, 0, 0); bm.close && bm.close(); return c; }
+const ocrRecord = p => p.ocr && p.ocr.for === p.out && p.ocr.words ? { words: p.ocr.words, w: p.ocr.w, h: p.ocr.h, text: p.ocr.text } : null;
+const ocrRestore = (p, o) => { if (o) p.ocr = { for: p.out, words: o.words, w: o.w, h: o.h, text: o.text, done: Promise.resolve() }; };
+
+// draft: written a moment after any change; the photo itself is kept so borders can be redone
+let draftT = 0, draftBusy = false, draftAgain = false;
+function saveDraftSoon(){ clearTimeout(draftT); draftT = setTimeout(saveDraft, 1200); }
+async function saveDraft(){
+  if (draftBusy){ draftAgain = true; return; } draftBusy = true;
+  try {
+    if (!pages.length) await DB.del('draft', 'current');
+    else {
+      const list = [];
+      for (const p of pages){
+        if (!p.srcBlob || p.srcBlobFor !== p.src){ p.srcBlob = await toBlob(p.src, .9); p.srcBlobFor = p.src; }
+        if (!p.outBlob || p.outBlobFor !== p.out){ p.outBlob = await toBlob(p.out, .88); p.outBlobFor = p.out; }
+        list.push({ src: p.srcBlob, out: p.outBlob, corners: p.corners, rot: p.rot, filter: p.filter, thumb: p.thumb, ocr: ocrRecord(p) });
+      }
+      await DB.put('draft', { pages: list, name: nameAuto ? '' : $('#fname').value, saved: Date.now() }, 'current');
+    }
+  } catch (err) { console.error('rascunho', err); }
+  draftBusy = false; if (draftAgain){ draftAgain = false; saveDraftSoon(); }
+}
+async function restoreDraft(){
+  try {
+    const d = await DB.get('draft', 'current'); if (!d || !d.pages || !d.pages.length || pages.length) return;
+    for (const r of d.pages){
+      const p = { id: ++uid, src: await blobToCanvas(r.src), out: await blobToCanvas(r.out), corners: r.corners, rot: r.rot, filter: r.filter, thumb: r.thumb };
+      p.srcBlob = r.src; p.srcBlobFor = p.src; p.outBlob = r.out; p.outBlobFor = p.out; ocrRestore(p, r.ocr);
+      pages.push(p);
+    }
+    if (d.name){ $('#fname').value = d.name; nameAuto = false; }
+    render(); toast(d.pages.length === 1 ? 'A página em andamento foi recuperada.' : `As ${d.pages.length} páginas em andamento foram recuperadas.`);
+  } catch (err) { console.error('recuperar', err); }
+}
+
+// library
+async function saveToLibrary(name){
+  const list = [];
+  for (const p of pages){
+    if (!p.outBlob || p.outBlobFor !== p.out){ p.outBlob = await toBlob(p.out, .88); p.outBlobFor = p.out; }
+    list.push({ out: p.outBlob, filter: p.filter, ocr: ocrRecord(p) });
+  }
+  const text = pages.map(p => (p.ocr && p.ocr.text) || '').join('\n');
+  const id = pages.libId || ('d' + Date.now());
+  pages.libId = id;   // exporting the same pages again updates the same entry
+  await DB.put('docs', { id, name: name.replace(/\.pdf$/i, ''), created: Date.now(), pages: list, thumb: pages[0].thumb, text });
+  toast('PDF pronto e guardado em Documentos.', 3500);
+}
+const fmtDate = t => new Date(t).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+let libDocs = [];
+async function openLibrary(){ show('lib'); libDocs = (await DB.all('docs').catch(() => [])).sort((a, b) => b.created - a.created); renderLib(); }
+function renderLib(){
+  const q = plain($('#libSearch').value.trim().toLowerCase());
+  const list = $('#libList'); list.textContent = '';
+  const found = libDocs.filter(d => !q || plain((d.name + ' ' + d.text).toLowerCase()).includes(q));
+  $('#libCount').textContent = libDocs.length ? `${libDocs.length} ${libDocs.length === 1 ? 'documento' : 'documentos'}` : '';
+  $('#libEmpty').hidden = libDocs.length > 0;
+  if (libDocs.length && !found.length){ const p = document.createElement('p'); p.className = 'note'; p.textContent = 'Nenhum documento com esse nome ou texto.'; list.append(p); }
+  for (const d of found){
+    const el = document.createElement('div'); el.className = 'doc';
+    const img = document.createElement('img'); img.src = d.thumb; img.alt = '';
+    const meta = document.createElement('div'); meta.className = 'meta';
+    const t = document.createElement('b'); t.textContent = d.name;
+    const sm = document.createElement('small'); sm.textContent = `${fmtDate(d.created)} · ${d.pages.length} ${d.pages.length === 1 ? 'página' : 'páginas'}`;
+    meta.append(t, sm);
+    if (q){ // a short excerpt around the match, with the match highlighted
+      const flat = d.text.replace(/\s+/g, ' '), at = plain(flat.toLowerCase()).indexOf(q);
+      if (at >= 0){ const sn = document.createElement('div'); sn.className = 'snip';
+        const a = Math.max(0, at - 40), m = document.createElement('mark'); m.textContent = flat.slice(at, at + q.length);
+        sn.append((a ? '…' : '') + flat.slice(a, at), m, flat.slice(at + q.length, at + q.length + 60) + '…'); meta.append(sn); }
+    }
+    const acts = document.createElement('div'); acts.className = 'acts';
+    const mk = (label, fn) => { const b = document.createElement('button'); b.type = 'button'; b.textContent = label; b.onclick = () => fn(b); acts.append(b); return b; };
+    if (canShareFiles) mk('Enviar', b => libExport(d, b, 'share'));
+    mk('Baixar', b => libExport(d, b, 'download'));
+    mk('Abrir', () => libOpen(d));
+    mk('Excluir', b => { if (!b.classList.contains('armed')){ b.classList.add('armed'); b.textContent = 'Excluir?'; setTimeout(() => { b.classList.remove('armed'); b.textContent = 'Excluir'; }, 3000); return; }
+      DB.del('docs', d.id).then(() => { libDocs = libDocs.filter(x => x.id !== d.id); renderLib(); toast('Documento excluído.'); }); });
+    meta.append(acts); el.append(img, meta); list.append(el);
+  }
+}
+async function libPages(d){ const out = []; for (const r of d.pages){ const p = { out: await blobToCanvas(r.out), filter: r.filter }; ocrRestore(p, r.ocr); out.push(p); } return out; }
+async function libExport(d, btn, how){
+  const label = btn.textContent; btn.disabled = true; btn.textContent = 'Gerando…';
+  try {
+    const { blob, name } = await makePdf(t => { btn.textContent = t; }, await libPages(d), cleanName(d.name));
+    if (how === 'share') await navigator.share({ files: [new File([blob], name, { type: 'application/pdf' })], title: name });
+    else { const url = URL.createObjectURL(blob), a = document.createElement('a'); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 60000); }
+  } catch (err) { if (!(err && err.name === 'AbortError')){ console.error(err); toast('Não consegui gerar esse PDF.'); } }
+  btn.disabled = false; btn.textContent = label;
+}
+// opening a saved document brings its pages back for changes (they were saved already treated)
+async function libOpen(d){
+  if (pages.length && !pages.libId){ toast('Salve ou limpe as páginas atuais antes de abrir outro documento.', 4500); return; }
+  pages.length = 0; delete pages.libId;
+  for (const p of await libPages(d)){ Object.assign(p, { id: ++uid, src: p.out, corners: fullCorners(p.out), rot: 0, thumb: thumbOf(p.out), outBlob: null }); pages.push(p); }
+  pages.libId = d.id; $('#fname').value = d.name; nameAuto = false; setHint('');
+  render(); show('home'); toast('Documento aberto. Toque numa página para mudar, ou gere o PDF de novo.', 4500);
+}
+$('#libBtn').onclick = openLibrary;
+$('#libBack').onclick = () => show('home');
+$('#libSearch').oninput = renderLib;
+$('#newDocBtn').onclick = e => {
+  const b = e.currentTarget;
+  if (!b.classList.contains('armed')){ b.classList.add('armed'); b.textContent = pages.libId ? 'Tocar de novo para limpar a tela' : 'As páginas não salvas serão apagadas. Tocar de novo para confirmar'; setTimeout(() => { b.classList.remove('armed'); b.textContent = 'Começar novo documento'; }, 3500); return; }
+  pages.length = 0; delete pages.libId; $('#fname').value = ''; nameAuto = true; setHint('');
+  b.classList.remove('armed'); b.textContent = 'Começar novo documento'; render(); toast('Pronto para um novo documento.');
+};
+
 /* ---------- sample photo ---------- */
 $('#sampleBtn').onclick = async () => {
   const c = newCanvas(1600, 1200), x = c.getContext('2d');
@@ -531,4 +665,5 @@ $('#sampleBtn').onclick = async () => {
 };
 
 render();
+restoreDraft();
 })();
